@@ -17,7 +17,7 @@ https://cfxr.eu.org/getSub
 `;
 
 let urls = [];
-let subConverter = "https://subapi.mouj.dpdns.org/3e422637d28d5615f420116fde36b42bd47d648b97fabcb6“
+let subConverter = "https://subapi.mouj.dpdns.org/3e422637d28d5615f420116fde36b42bd47d648b97fabcb6"
 let subConfig = "https://raw.githubusercontent.com/SweerItTer/CF-Workers-SUB/refs/heads/confg/ACL4SSR_Online_Full_Mannix.ini"; // 订阅配置文件
 let subProtocol = 'https';
 
