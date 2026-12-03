@@ -149,7 +149,9 @@ export default {
 			const text = utf8Decoder.decode(encodedData);
 
 			//去重
-			const uniqueLines = new Set(text.split('\n'));
+			const lines = text.split('\n');
+			// 仅在转换后端回读临时订阅时适配代理链接。
+			const uniqueLines = new Set(token === fakeToken ? lines.map(normalizeConverterProxyLink) : lines);
 			const result = [...uniqueLines].join('\n');
 			//console.log(result);
 
@@ -264,6 +266,32 @@ async function sendMessage(type, ip, add_data = "") {
 				'User-Agent': 'Mozilla/5.0 Chrome/90.0.4430.72'
 			}
 		});
+	}
+}
+
+function normalizeConverterProxyLink(line) {
+	if (!/^(?:https|socks5):\/\//i.test(line)) return line;
+
+	try {
+		const proxy = new URL(line);
+		if (!proxy.hostname || (proxy.pathname && proxy.pathname !== '/')) return line;
+
+		const scheme = proxy.protocol === 'https:' ? 'https' : 'socks';
+		const host = proxy.hostname.replace(/^\[(.*)\]$/, '$1');
+		const sni = proxy.searchParams.get('sni');
+		if (sni && sni.toLowerCase() !== host.toLowerCase()) return line;
+
+		const params = new URLSearchParams({
+			port: proxy.port || (scheme === 'https' ? '443' : '1080'),
+			user: decodeURIComponent(proxy.username),
+			pass: decodeURIComponent(proxy.password),
+			remarks: decodeURIComponent(proxy.hash.slice(1))
+		});
+		// subconverter 按原样读取 server 字段，IPv6 的冒号需要保留。
+		const server = encodeURIComponent(host).replace(/%3A/g, ':');
+		return 'tg://' + scheme + '?server=' + server + '&' + params;
+	} catch {
+		return line;
 	}
 }
 
