@@ -337,7 +337,58 @@ function clashFix(content) {
 
 		content = result;
 	}
-	return content;
+	return deduplicateClashRules(content);
+}
+
+// 仅处理 subconverter 输出的顶层 rules 列表，跨策略组保留首次出现的匹配条件。
+function deduplicateClashRules(content) {
+	const newline = content.includes('\r\n') ? '\r\n' : '\n';
+	const lines = content.split(newline);
+	const start = lines.findIndex(line => /^rules:\s*(?:#.*)?$/.test(line));
+	if (start < 0) return content;
+
+	const seen = new Set();
+	const result = lines.slice(0, start + 1);
+	let i = start + 1;
+	for (; i < lines.length; i++) {
+		const line = lines[i];
+		const item = line.trim();
+		if (!item || item.startsWith('#')) {
+			result.push(line);
+			continue;
+		}
+		if (!/^-\s+/.test(item)) break;
+
+		const value = item.slice(1).trimStart();
+		const quoted = value.match(/^(['"])(.*)\1(?:\s+#.*)?$/);
+		const rule = quoted ? quoted[2] : value.replace(/\s+#.*$/, '').trimEnd();
+		const key = clashRuleKey(rule);
+		if (key !== null) {
+			if (seen.has(key)) continue;
+			seen.add(key);
+		}
+		result.push(line);
+	}
+	return result.concat(lines.slice(i)).join(newline);
+}
+
+function clashRuleKey(rule) {
+	const fields = rule.split(',').map(field => field.trim());
+	const type = fields[0];
+	if (type === 'MATCH' || type === 'FINAL') return fields.length === 2 ? 'MATCH' : null;
+	// 子规则的目标是另一组匹配条件，不能当作出站策略删除。
+	if (type === 'SUB-RULE' || !/^[A-Z][A-Z0-9-]*$/.test(type)) return null;
+
+	// 逻辑规则的括号内也有逗号，整个表达式都属于匹配条件。
+	if (type === 'AND' || type === 'OR' || type === 'NOT') {
+		const end = rule.lastIndexOf(')');
+		if (end < 0 || !/^\s*,\s*[^,]+$/.test(rule.slice(end + 1))) return null;
+		return rule.slice(0, end + 1);
+	}
+	if (fields.length < 3 || !fields[1] || !fields[2]) return null;
+	// 只忽略策略名，保留 no-resolve、src 等参数。无法识别的格式原样返回。
+	if (fields.slice(3).some(flag => flag !== 'no-resolve' && flag !== 'src')) return null;
+	return [type, fields[1], ...fields.slice(3)].join(',');
 }
 
 async function proxyURL(proxyURL, url) {
