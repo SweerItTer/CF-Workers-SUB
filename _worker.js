@@ -337,7 +337,136 @@ function clashFix(content) {
 
 		content = result;
 	}
-	return deduplicateClashRules(content);
+	return preferClashUDP(deduplicateClashRules(content));
+}
+
+// 只读取本订阅转换器输出的节点、组和成员，避免将密码或嵌套字段误认成类型。
+// 不重新序列化节点，服务器地址、凭据和传输参数均保留原文。
+function clashScalar(text) {
+	const s = text.trim();
+	if (s.startsWith('"')) {
+		try { return JSON.parse(s); } catch { return null; }
+	}
+	if (s.startsWith("'")) return s.endsWith("'") ? s.slice(1, -1).replace(/''/g, "'") : null;
+	return s;
+}
+
+function clashNode(line) {
+	const m = line.match(/^  - \{name: ("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^,'"][^,]*), (.*)\}\s*$/);
+	if (!m) return null;
+	const name = clashScalar(m[1]);
+	// 只关心顶层 type 和 udp。带引号的值和嵌套的 flow 集合整体跳过。
+	const fields = m[2].replace(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'/g, '""')
+		.replace(/\{[^{}]*\}|\[[^\[\]]*\]/g, '');
+	const type = fields.match(/(?:^|, )type: ([\w-]+)(?:,|$)/)?.[1];
+	if (!name || !type || /[[\]{}]/.test(fields)) return null;
+	const udp = /(?:^|, )udp: true(?:,|$)/.test(fields);
+	const capable = /^(hysteria|hysteria2|tuic|wireguard)$/.test(type) ||
+		(udp && /^(ss|ssr|vmess|vless|trojan|socks5|anytls|snell|mieru)$/.test(type));
+	return { name, capable, rawName: m[1] };
+}
+
+function clashRegion(name) {
+	const flag = name.match(/^([🇦-🇿]{2})/u);
+	if (flag) return Array.from(flag[1], c => String.fromCharCode(c.codePointAt(0) - 0x1F1E6 + 65)).join('');
+	// 只接受明确的地区前缀，不从节点名中间猜测地区。
+	return name.match(/^([A-Z]{2})[-_ ](?=[A-Za-z0-9])/)?.[1];
+}
+
+// P0/P1 在选节点时处理。P2 只给能找到同区备选的手动 TCP 节点生成 rematch。
+// 子规则直接指向原 TCP 节点和同区 UDP 出口，不再经过主规则或地区 select。
+function preferClashUDP(content) {
+	const nl = content.includes('\r\n') ? '\r\n' : '\n';
+	const offset = content.indexOf(nl + 'proxies:' + nl);
+	const start = content.startsWith('proxies:' + nl) ? 0 : (offset < 0 ? -1 : offset + nl.length);
+	const end = content.indexOf(nl + 'rules:' + nl);
+	if (start < 0 || end <= start || /^sub-rules:|dialer-proxy:|type: rematch/m.test(content)) return content;
+	const lines = content.slice(start, end).split(nl);
+	const split = lines.indexOf('proxy-groups:');
+	if (split < 2) return content;
+	const nodes = new Map(), groups = [];
+	for (let i = 1; i < split; i++) {
+		if (!lines[i].trim()) continue;
+		const node = clashNode(lines[i]);
+		if (!node || nodes.has(node.name)) return content;
+		nodes.set(node.name, { ...node, index: i });
+	}
+	for (let i = split + 1; i < lines.length;) {
+		if (!lines[i].trim()) { i++; continue; }
+		if (!lines[i].startsWith('  - name: ')) return content;
+		const name = clashScalar(lines[i++].slice(10));
+		let type;
+		while (i < lines.length && lines[i].startsWith('    ') && lines[i] !== '    proxies:') {
+			if (lines[i].startsWith('    type: ')) type = lines[i].slice(10).trim();
+			i++;
+		}
+		if (!name || !type || lines[i++] !== '    proxies:') return content;
+		const members = [];
+		while (i < lines.length && lines[i].startsWith('      - ')) {
+			const member = clashScalar(lines[i].slice(8));
+			if (!member) return content;
+			members.push({ name: member, index: i++ });
+		}
+		if (!members.length) return content;
+		groups.push({ name, type, members });
+	}
+	const names = new Set([...nodes.keys(), ...groups.map(g => g.name)]);
+	if (!names.has('🎯 指定') || groups.some(g => g.members.some(m =>
+		!names.has(m.name) && !['DIRECT', 'REJECT'].includes(m.name)))) return content;
+
+	const regions = new Map(), preferred = new Map(), peers = new Map();
+	const removed = new Set(), manual = new Set();
+	for (const g of groups) {
+		if (g.type === 'select') {
+			for (const m of g.members) if (nodes.has(m.name)) manual.add(m.name);
+			continue;
+		}
+		if (g.type !== 'url-test') continue;
+		const eligible = g.members.filter(m => nodes.get(m.name)?.capable);
+		// 不能把空池改成 DIRECT，也不能让转换结果出现空组。
+		if (!eligible.length) continue;
+		for (const m of g.members) if (!nodes.get(m.name)?.capable) removed.add(m.index);
+		const cc = clashRegion(g.name);
+		if (!cc || !g.name.endsWith('优选')) continue;
+		preferred.set(cc, g.name);
+		for (const m of g.members) {
+			const previous = regions.get(m.name);
+			regions.set(m.name, previous === undefined || previous === cc ? cc : null);
+		}
+	}
+	// 其他优选混有多个国家，只按相同地区标记配对，不把整组作为备选。
+	const regionFor = n => regions.has(n) ? regions.get(n) : clashRegion(n);
+	for (const [name, n] of nodes) {
+		const cc = regionFor(name);
+		if (cc && n.capable && !peers.has(cc) && !name.includes(',')) peers.set(cc, name);
+	}
+	const pairs = [], subRules = [], paired = new Set();
+	for (const name of manual) {
+		const node = nodes.get(name);
+		if (node.capable) continue;
+		const cc = regionFor(name);
+		const backup = preferred.get(cc) || peers.get(cc);
+		if (!backup) continue;
+		const tcp = name.replace(/,/g, '，') + ' [TCP]';
+		if (names.has(tcp)) continue;
+		names.add(tcp);
+		const id = 'udp-' + cc + '-' + pairs.length;
+		// 原名留给选择入口，避免客户端已保存的手动选择失效。
+		lines[node.index] = lines[node.index].replace(node.rawName, () => JSON.stringify(tcp));
+		pairs.push('  - {name: ' + JSON.stringify(name) + ', type: rematch, target-sub-rule: ' + id + '}');
+		subRules.push('  ' + id + ':', '    - ' + JSON.stringify('NETWORK,UDP,' + backup),
+			'    - ' + JSON.stringify('NETWORK,TCP,' + tcp));
+		paired.add(name);
+	}
+	for (const g of groups) {
+		if (g.type !== 'select') continue;
+		const unavailable = g.members.filter(m => nodes.has(m.name) && !nodes.get(m.name).capable && !paired.has(m.name));
+		if (unavailable.length < g.members.length) for (const m of unavailable) removed.add(m.index);
+	}
+	const result = lines.filter((_, i) => !removed.has(i));
+	result.splice(split, 0, ...pairs);
+	if (subRules.length) result.push('sub-rules:', ...subRules);
+	return content.slice(0, start) + result.join(nl) + content.slice(end);
 }
 
 // 仅处理 subconverter 输出的顶层 rules 列表，跨策略组保留首次出现的匹配条件。
