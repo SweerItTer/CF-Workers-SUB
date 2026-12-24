@@ -316,7 +316,7 @@ async function MD5MD5(text) {
 }
 
 function clashFix(content) {
-	if (content.includes('wireguard') && !content.includes('remote-dns-resolve')) {
+	if (content.includes('type: wireguard') && !content.includes('remote-dns-resolve')) {
 		let lines;
 		if (content.includes('\r\n')) {
 			lines = content.split('\r\n');
@@ -348,6 +348,8 @@ function deduplicateClashRules(content) {
 	if (start < 0) return content;
 
 	const seen = new Set();
+	const suffixes = new Map();
+	const keywords = Object.create(null);
 	const result = lines.slice(0, start + 1);
 	let i = start + 1;
 	for (; i < lines.length; i++) {
@@ -362,18 +364,57 @@ function deduplicateClashRules(content) {
 		const value = item.slice(1).trimStart();
 		const quoted = value.match(/^(['"])(.*)\1(?:\s+#.*)?$/);
 		const rule = quoted ? quoted[2] : value.replace(/\s+#.*$/, '').trimEnd();
-		const key = clashRuleKey(rule);
+		const fields = rule.split(',').map(field => field.trim());
+		const key = clashRuleKey(rule, fields);
 		if (key !== null) {
 			if (seen.has(key)) continue;
 			seen.add(key);
+			if (coveredClashDomain(fields, suffixes, keywords)) continue;
 		}
 		result.push(line);
 	}
 	return result.concat(lines.slice(i)).join(newline);
 }
 
-function clashRuleKey(rule) {
-	const fields = rule.split(',').map(field => field.trim());
+// 只跨组删除被完整包含的普通域名规则。同组的不同写法及带参数的规则保持原样。
+function coveredClashDomain(fields, suffixes, keywords) {
+	const [type, value, policy] = fields;
+	if (fields.length !== 3 || (type !== 'DOMAIN' && type !== 'DOMAIN-SUFFIX' && type !== 'DOMAIN-KEYWORD')) return false;
+	if (!/^[a-z0-9_.-]+$/i.test(value)) return false;
+	const domain = value.toLowerCase();
+
+	// 用前缀树查找已出现的关键词，避免每条域名规则都遍历全部关键词。
+	for (let i = 0; i < domain.length; i++) {
+		let node = keywords;
+		for (let j = i; j < domain.length; j++) {
+			node = node[domain[j]];
+			if (!node) break;
+			if (node.policy && node.policy !== policy) return true;
+		}
+	}
+	if (type === 'DOMAIN-KEYWORD') {
+		let node = keywords;
+		for (const char of domain) {
+			node[char] ??= Object.create(null);
+			node = node[char];
+		}
+		node.policy = policy;
+		return false;
+	}
+
+	// 按标签查找自身及父域，避免把 notexample.com 当作 example.com 的子域。
+	for (let start = 0; start < domain.length;) {
+		const group = suffixes.get(domain.slice(start));
+		if (group !== undefined && group !== policy) return true;
+		const dot = domain.indexOf('.', start);
+		if (dot < 0) break;
+		start = dot + 1;
+	}
+	if (type === 'DOMAIN-SUFFIX') suffixes.set(domain, policy);
+	return false;
+}
+
+function clashRuleKey(rule, fields) {
 	const type = fields[0];
 	if (type === 'MATCH' || type === 'FINAL') return fields.length === 2 ? 'MATCH' : null;
 	// 子规则的目标是另一组匹配条件，不能当作出站策略删除。
@@ -386,6 +427,8 @@ function clashRuleKey(rule) {
 		return rule.slice(0, end + 1);
 	}
 	if (fields.length < 3 || !fields[1] || !fields[2]) return null;
+	// PASS 会继续匹配，不能遮住后面的规则。
+	if (fields[2] === 'PASS' || fields[2] === 'PASS-RULE') return null;
 	// 只忽略策略名，保留 no-resolve、src 等参数。无法识别的格式原样返回。
 	if (fields.slice(3).some(flag => flag !== 'no-resolve' && flag !== 'src')) return null;
 	return [type, fields[1], ...fields.slice(3)].join(',');
